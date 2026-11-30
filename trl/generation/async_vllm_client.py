@@ -165,6 +165,12 @@ class AsyncVLLMClient:
         if response.status_code != 200:
             raise Exception(f"Request failed: {response.status_code}, {response.text}")
 
+    def start_draft_weight_update(self) -> None:
+        """Like [`start_weight_update`], but the chunks that follow load into the speculative-decoding drafter."""
+        response = requests.post(f"{self.server_url}/start_draft_weight_update", timeout=self.timeout)
+        if response.status_code != 200:
+            raise Exception(f"Request failed: {response.status_code}, {response.text}")
+
     def update_weights(self, update_info: dict) -> None:
         """Drive the workers' blocking NCCL recv; returns once the server has received every chunk."""
         response = requests.post(

@@ -91,6 +91,20 @@ class AsyncGRPOConfig(_BaseConfig):
             request, and each weight-sync call. Waiting for the server and weight-sync calls raise when it runs out; a
             generation request that times out is retried.
 
+        > Parameters that control the speculative-decoding drafter
+
+        drafter_model (`str`, *optional*):
+            Hub id or path of a Qwen3 DSpark drafter (e.g. `"deepseek-ai/dspark_qwen3_8b_block7"`) to co-train with the
+            policy, the one the vLLM server speculates with (`--speculative-config`). The drafter learns on the policy's
+            rollouts, from the policy's own hidden states and distribution, and is synced to the server with the policy,
+            so that its acceptance rate follows the policy as training moves it. The drafter's embeddings and output head
+            must be the policy's: vLLM shares them with the target. If `None`, the server's drafter, if any, stays
+            frozen.
+        drafter_learning_rate (`float`, *optional*, defaults to `1e-4`):
+            Learning rate of the drafter's own AdamW optimizer.
+        drafter_num_anchors (`int`, *optional*, defaults to `32`):
+            Number of drafting blocks trained per row and micro-batch, each starting at a random completion token.
+
         > Parameters that control the training
 
         epsilon (`float`, *optional*, defaults to `0.2`):
@@ -307,6 +321,23 @@ class AsyncGRPOConfig(_BaseConfig):
             "generation request, and each weight-sync call. Waiting for the server and weight-sync calls raise when "
             "it runs out; a generation request that times out is retried."
         },
+    )
+
+    # Parameters that control the speculative-decoding drafter
+    drafter_model: str | None = field(
+        default=None,
+        metadata={
+            "help": "Hub id or path of a Qwen3 DSpark drafter to co-train with the policy, the one the vLLM server "
+            "speculates with. If `None`, the server's drafter, if any, stays frozen."
+        },
+    )
+    drafter_learning_rate: float = field(
+        default=1e-4,
+        metadata={"help": "Learning rate of the drafter's own AdamW optimizer."},
+    )
+    drafter_num_anchors: int = field(
+        default=32,
+        metadata={"help": "Number of drafting blocks trained per row and micro-batch."},
     )
 
     # Parameters that control the training

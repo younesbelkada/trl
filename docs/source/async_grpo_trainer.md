@@ -470,6 +470,46 @@ vLLM loads adapters from disk rather than over the network, so the trainer write
 > [!TIP]
 > Adapter sync is not always faster. vLLM generates roughly 1.33 to 1.39x slower per token when it serves a LoRA adapter than when it serves merged weights, and generation is usually what dominates wall-clock time in RL. What you get in return is a much shorter pause at each sync and about 1% of the sync bandwidth. If generation throughput is your bottleneck, merged sync is often still the better choice.
 
+### Co-train a speculative-decoding drafter
+
+Rollout generation usually dominates RL wall-clock time, and speculative decoding speeds it up: a small drafter proposes several tokens, and the policy verifies them in one forward pass. It is lossless with probabilistic verification, as vLLM's `"draft_sample_method": "probabilistic"`: the sampled tokens and their log-probabilities are the policy's whatever the drafter proposes, so the importance ratios are unchanged. A drafter is trained to imitate the model it starts from, though, so its acceptance rate falls as RL moves the policy away from it.
+
+Set `drafter_model` to the drafter the server speculates with, and the trainer co-trains it, following [NeMo RL](https://docs.nvidia.com/nemo/rl/nightly/guides/automodel-speculative-decoding.html). At every step the drafter learns on the policy's rollouts from the policy's own hidden states and output distribution, both detached so the policy's gradient is unchanged, with its own AdamW optimizer (`drafter_learning_rate`), and it is sent to the server at every weight sync.
+
+```python
+from datasets import load_dataset
+from peft import LoraConfig
+from trl import AsyncGRPOConfig, AsyncGRPOTrainer
+from trl.rewards import accuracy_reward
+
+if __name__ == "__main__":
+    dataset = load_dataset("trl-lib/DeepMath-103K", split="train")
+
+    trainer = AsyncGRPOTrainer(
+        model="Qwen/Qwen3-8B",
+        reward_funcs=accuracy_reward,
+        train_dataset=dataset,
+        args=AsyncGRPOConfig(drafter_model="deepseek-ai/dspark_qwen3_8b_block7"),
+        peft_config=LoraConfig(r=32, lora_alpha=64, target_modules="all-linear"),
+    )
+    trainer.train()
+```
+
+Start the server with the same drafter:
+
+```bash
+VLLM_SERVER_DEV_MODE=1 VLLM_ALLOW_RUNTIME_LORA_UPDATING=1 vllm serve Qwen/Qwen3-8B --gpu-memory-utilization 0.9 \
+    --weight-transfer-config '{"backend": "nccl"}' \
+    --logprobs-mode processed_logprobs \
+    --max-model-len 4096 \
+    --enable-lora --max-lora-rank 32 --max-loras 6 \
+    --speculative-config '{"method": "dspark", "model": "deepseek-ai/dspark_qwen3_8b_block7", "num_speculative_tokens": 7, "draft_sample_method": "probabilistic"}'
+```
+
+On DeepMath with a Qwen3-8B LoRA policy at learning rate `1e-4`, the frozen drafter's mean accepted length fell from 4.9 to 3.7 tokens per draft over 150 steps (first to last quarter), while the co-trained one went from 4.7 to 4.5. `drafter/acceptance_length` logs the drafter's own estimate on the batch, and `drafter/loss` and `drafter/grad_norm` its training.
+
+Drafter co-training supports Qwen3 DSpark drafters, a single training process, and vLLM 0.34.0 or later, whose server takes drafter weight updates (`/start_draft_weight_update`). The drafter's embeddings and output head must be the policy's: vLLM then shares the target's with the drafter, so the trainer reads the policy's and never updates them.
+
 ### Using a custom reward function
 
 The [`AsyncGRPOTrainer`] supports using custom reward functions. To ensure compatibility, your reward function must satisfy the following requirements:

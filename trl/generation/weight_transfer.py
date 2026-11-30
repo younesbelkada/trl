@@ -57,6 +57,8 @@ class WeightTransferClient:
         compute_dtype (`str`, *optional*):
             Dtype the trainer's forward runs in under mixed precision (`"bfloat16"` or `"float16"`). The server's dtype
             is checked against it rather than against the fp32 master weights.
+        draft (`bool`, *optional*, defaults to `False`):
+            Whether the weights go to the server's speculative-decoding drafter instead of the target model.
     """
 
     def __init__(
@@ -64,11 +66,13 @@ class WeightTransferClient:
         vllm_client: AsyncVLLMClient,
         weight_update_info: dict,
         compute_dtype: str | None = None,
+        draft: bool = False,
     ):
         if not is_vllm_available():
             raise ImportError("vLLM is required to use WeightTransferClient. Install it with: pip install vllm")
         self.vllm = vllm_client
         self.compute_dtype = compute_dtype
+        self.draft = draft
         self._weight_update_info = weight_update_info
         if not _HAS_STATEFUL_TRAINER_ENGINE:
             self._weight_update_info = {**weight_update_info, "packed": True}
@@ -130,7 +134,10 @@ class WeightTransferClient:
             return
         t0 = time.time()
         # Prepare the workers for the reload; must complete before any weights are sent.
-        self.vllm.start_weight_update()
+        if self.draft:
+            self.vllm.start_draft_weight_update()
+        else:
+            self.vllm.start_weight_update()
         # The manifest is collected before FSDP2 upcasts low-precision parameters to fp32, and the server sizes its
         # receive buffers from it, so each tensor is sent in the dtype the manifest declares.
         dtypes = [getattr(torch, dtype_name) for dtype_name in self._weight_update_info["dtype_names"]]

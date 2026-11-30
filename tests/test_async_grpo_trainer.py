@@ -55,6 +55,7 @@ from trl import AsyncGRPOConfig, AsyncGRPOTrainer
 from trl.chat_template_utils import _SUPPORTS_RESPONSE_TEMPLATE
 from trl.generation import weight_transfer as weight_transfer_module
 from trl.generation.weight_transfer import WeightTransferClient
+from trl.models.dspark import DSparkDrafter
 from trl.trainer import async_grpo_trainer as async_grpo_trainer_module
 from trl.trainer.async_grpo_trainer import (
     TREE_ATTENTION,
@@ -73,9 +74,11 @@ from trl.trainer.async_grpo_trainer import (
     _iter_vllm_named_params,
     _reduce_metric,
     _spawn_stop_watcher,
+    dspark_blocks,
     round_lora_rank,
     save_lora_adapter,
     select_adapter_sync,
+    unpad_tree,
     validate_lora_for_vllm_sync,
 )
 from trl.trainer.base_trainer import _BaseTrainer
@@ -4647,6 +4650,79 @@ class TestTreePackingRefusesUnsupportedModels(TrlTestCase):
 def _finalize(turns, rollout_id="r0"):
     rows, _drifts = _chain_to_sequences(Rollout([], [], turns, rollout_id=rollout_id))
     return rows
+
+
+class TestDSparkDrafter(TrlTestCase):
+    """Drafter co-training's blocks and attention, on a packed row and a tiny drafter, without a GPU."""
+
+    # A shared prompt and three completions, two of them forking after their first token
+    SAMPLES = [
+        [101, 102, 103, 201, 202, 203, 204, 205],
+        [101, 102, 103, 201, 302, 303, 304, 305],
+        [101, 102, 103, 401, 402, 403, 404, 405],
+    ]
+
+    def _row(self):
+        row = _tree_row([_tree_sample(tokens, n_prompt=3) for tokens in self.SAMPLES]).pack()
+        return row, unpad_tree({key: value[None] for key, value in row.items()})
+
+    def test_blocks_attend_to_their_own_sample_and_predict_its_next_tokens(self):
+        row, tree = self._row()
+        block_size, n = 3, len(row["input_ids"])
+
+        anchors, mask = dspark_blocks(row["shift_labels"], tree, block_size, num_anchors=100)
+
+        assert len(anchors) > 0
+        for i, anchor in enumerate(anchors.tolist()):
+            rows = mask[i * block_size : (i + 1) * block_size]
+            assert (rows == rows[0]).all()  # the slots of a block see the same keys
+            context = rows[0, :n].nonzero().squeeze(-1)
+            context = context[row["position_ids"][context].argsort()]
+            assert rows[0, n:].nonzero().squeeze(-1).tolist() == list(range(i * block_size, (i + 1) * block_size))
+            # The context, the anchor, then the block's targets: one sample's tokens in order
+            sequence = (
+                row["input_ids"][context].tolist()
+                + [row["input_ids"][anchor].item()]
+                + row["shift_labels"][anchor : anchor + block_size].tolist()
+            )
+            assert any(tokens[: len(sequence)] == sequence for tokens in self.SAMPLES)
+            assert len(context) == row["position_ids"][anchor]
+
+    def test_drafter_reads_only_the_context_its_mask_allows(self):
+        row, tree = self._row()
+        config = AutoConfig.for_model(
+            "qwen3",
+            hidden_size=32,
+            intermediate_size=64,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            num_hidden_layers=2,
+            vocab_size=500,
+            rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+        )
+        config.target_layer_ids, config.block_size, config.markov_rank, config.mask_token_id = [0, 1], 3, 4, 499
+        torch.manual_seed(0)
+        drafter = DSparkDrafter(config)
+        embed_weight, lm_head_weight = torch.randn(500, 32), torch.randn(500, 32)
+        anchors, mask = dspark_blocks(row["shift_labels"], tree, config.block_size, num_anchors=1)
+        positions = row["position_ids"]
+        labels = row["shift_labels"][anchors[:, None] + torch.arange(config.block_size)]
+        previous_ids = torch.cat([row["input_ids"][anchors][:, None], labels[:, :-1]], 1)
+
+        def draft(target_hidden):
+            args = (positions, row["input_ids"][anchors], positions[anchors], previous_ids, mask)
+            return drafter(target_hidden, *args, embed_weight, lm_head_weight)[0]
+
+        target_hidden = torch.randn(len(positions), 2 * 32)
+        logits = draft(target_hidden)
+        visible = mask[0, : len(positions)]
+        hidden_out, hidden_in = target_hidden.clone(), target_hidden.clone()
+        hidden_out[~visible] += 1.0
+        hidden_in[visible] += 1.0
+
+        torch.testing.assert_close(draft(hidden_out), logits)
+        assert not torch.allclose(draft(hidden_in), logits)
 
 
 class TestMetricReduction(TrlTestCase):

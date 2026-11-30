@@ -53,11 +53,20 @@ from accelerate import Accelerator
 from accelerate.logging import get_logger
 from accelerate.utils import broadcast_object_list, is_peft_model, set_seed
 from datasets import Dataset, IterableDataset
+from huggingface_hub import hf_hub_download
 from packaging.version import Version
+from safetensors.torch import load_file
 from torch.distributed._tensor import DTensor
 from torch.distributed.tensor.experimental import implicit_replication
 from torch.utils.data import DataLoader
-from transformers import AttentionInterface, AutoTokenizer, PreTrainedModel, PreTrainedTokenizerBase, TrainerCallback
+from transformers import (
+    AttentionInterface,
+    AutoConfig,
+    AutoTokenizer,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+    TrainerCallback,
+)
 from transformers.data.data_collator import DataCollatorMixin
 from transformers.integrations.flash_attention import get_target_dtype
 from transformers.masking_utils import AttentionMaskInterface
@@ -76,7 +85,8 @@ from ..chat_template_utils import (
 from ..data_utils import is_conversational
 from ..generation.async_vllm_client import AsyncVLLMClient
 from ..generation.weight_transfer import WeightTransferClient
-from ..import_utils import is_aiohttp_available, is_jmespath_available
+from ..import_utils import is_aiohttp_available, is_jmespath_available, is_vllm_available
+from ..models.dspark import DSparkDrafter
 from .async_grpo_config import AsyncGRPOConfig
 from .base_trainer import _BaseTrainer
 from .utils import (
@@ -352,6 +362,47 @@ def unpad_tree(inputs: dict[str, torch.Tensor]) -> dict[str, Any]:
         "tree_level_sizes": level_sizes,
         "tree_n_chunks": n_chunks,
     }
+
+
+def dspark_blocks(
+    labels: torch.Tensor, tree: dict[str, Any], block_size: int, num_anchors: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Random drafting blocks of a packed [`TreeRow`] to train a DSpark drafter on, and the attention mask of their slots.
+
+    An anchor is a position whose `block_size` positions from it all predict trained tokens and lie in one segment, so
+    that the block's targets are one sample's next tokens. The block's slots attend to the anchor's context, its
+    root-to-segment path up to the anchor (exclusive), and to their own block.
+
+    Args:
+        labels (`torch.Tensor` of shape `(N,)`):
+            Next-token label of every position of the row, `-100` where no token is trained.
+        tree (`dict[str, Any]`):
+            The row's tree, from [`unpad_tree`].
+        block_size (`int`):
+            Number of slots per block.
+        num_anchors (`int`):
+            Maximum number of blocks.
+
+    Returns:
+        `tuple[torch.Tensor, torch.Tensor]`:
+            The anchors' positions, of shape `(A,)`, and the mask of what each slot attends to, of shape
+            `(A * block_size, N + A * block_size)`: the row's positions, then the blocks' slots.
+    """
+    cu_q, cu_k, kv_index = tree["tree_cu_seqlens_q"].long(), tree["tree_cu_seqlens_k"].long(), tree["tree_kv_index"]
+    n = len(labels)
+    segment = torch.searchsorted(cu_q, torch.arange(n, device=labels.device), right=True) - 1
+    trained = (labels != -100).int().unfold(0, block_size, 1).sum(-1) == block_size
+    anchors = (trained & (segment[: n - block_size + 1] == segment[block_size - 1 :])).nonzero().squeeze(-1)
+    anchors = anchors[torch.randperm(len(anchors), device=anchors.device)[:num_anchors]]
+    num_slots = len(anchors) * block_size
+    mask = torch.zeros(num_slots, n + num_slots, dtype=torch.bool, device=labels.device)
+    for i, (anchor, seg) in enumerate(zip(anchors.tolist(), segment[anchors].tolist(), strict=True)):
+        path = kv_index[cu_k[seg] : cu_k[seg + 1]]
+        rows = slice(i * block_size, (i + 1) * block_size)
+        mask[rows, path[: len(path) - int(cu_q[seg + 1]) + anchor]] = True
+        mask[rows, n + i * block_size : n + (i + 1) * block_size] = True
+    return anchors, mask
 
 
 TREE_ATTENTION = "tree_fa3"
@@ -2278,6 +2329,12 @@ class _TrainBeginCallback(TrainerCallback):
         self._fired = True
         if self._trainer.accelerator.is_main_process and self._trainer.weight_transfer is not None:
             self._trainer.weight_transfer.init_weight_transfer()
+        if self._trainer.drafter is not None:
+            # The policy's NCCL group, if it has one, carries the drafter's weights too
+            if self._trainer.weight_transfer is None:
+                self._trainer.drafter_transfer.init_weight_transfer()
+            else:
+                self._trainer.drafter_transfer.model_update_group = self._trainer.weight_transfer.model_update_group
         self._trainer._sync_weight()
         if self._trainer.accelerator.is_main_process and self._trainer.rollout_worker is not None:
             self._trainer.rollout_worker.start()
@@ -3528,13 +3585,133 @@ class AsyncGRPOTrainer(_BaseTrainer):
             self.rollout_worker = None
             self.weight_transfer = None
 
+        self.drafter = None
+        if self.args.drafter_model is not None:
+            self._init_drafter()
+
         # Add callbacks. Cold weight sync + worker start on train begin, then periodic weight syncs.
         self.add_callback(_OptimizerTimeCallback(self))
         self.add_callback(_TrainBeginCallback(self))
+        if self.drafter is not None:
+            # Before the weight sync, which sends the stepped drafter
+            self.add_callback(StepIntervalCallback(self._drafter_step, 1))
         self.add_callback(StepIntervalCallback(self._sync_weight, self.args.weight_sync_steps))
         self.add_callback(StepIntervalCallback(self._log_step_metrics, 1))
         if self._epoch_stop_groups is not None:
             self.add_callback(_EpochStopCallback(self, self._epoch_stop_groups))
+
+    def _init_drafter(self) -> None:
+        """Load the speculative-decoding drafter to co-train (`drafter_model`), its optimizer and its weight transfer.
+
+        After NeMo RL's drafter co-training
+        (https://docs.nvidia.com/nemo/rl/nightly/guides/automodel-speculative-decoding.html): the drafter learns at
+        every step on the policy's rollouts, from the policy's hidden states and distribution (both detached, so the
+        policy's gradient is untouched), and is synced to the vLLM server with the policy.
+        """
+        if self.accelerator.num_processes > 1:
+            raise NotImplementedError(
+                "Co-training a drafter (`drafter_model`) supports a single training process only."
+            )
+        if not is_vllm_available(min_version="0.34.0"):
+            raise ImportError(
+                "Co-training a drafter (`drafter_model`) needs vLLM >= 0.34.0 for drafter weight updates."
+            )
+        model = self.accelerator.unwrap_model(self.model)
+        config = AutoConfig.from_pretrained(self.args.drafter_model)
+        path = self.args.drafter_model
+        path = (
+            os.path.join(path, "model.safetensors")
+            if os.path.isdir(path)
+            else hf_hub_download(path, "model.safetensors")
+        )
+        state_dict = load_file(path)
+        # vLLM gives the drafter the target's embeddings and output head when the drafter's equal them (and then a
+        # drafter update would overwrite the target's), so the drafter reads the policy's, which must match
+        shared = {"embed_tokens.weight": model.get_input_embeddings(), "lm_head.weight": model.get_output_embeddings()}
+        for name, module in shared.items():
+            if not torch.equal(state_dict.pop(name).to(module.weight), module.weight):
+                raise ValueError(
+                    f"The drafter's `{name}` differs from the policy's. Drafter co-training needs a drafter that "
+                    "shares the policy's embeddings and output head."
+                )
+        with self.accelerator.device:
+            self.drafter = DSparkDrafter(config)
+        self.drafter.load_state_dict(state_dict)
+        self.drafter_optimizer = torch.optim.AdamW(
+            self.drafter.parameters(), lr=self.args.drafter_learning_rate, weight_decay=0.0
+        )
+        decoder = model.get_decoder()
+        self._drafter_capture = [decoder.layers[i] for i in config.target_layer_ids] + [decoder.norm]
+        names = [name for name, _ in self.drafter.named_parameters()]
+        weight_update_info = {
+            "names": names,
+            "dtype_names": [self.compute_dtype] * len(names),
+            "shapes": [list(param.shape) for param in self.drafter.parameters()],
+        }
+        self.drafter_transfer = WeightTransferClient(
+            self.vllm_client, weight_update_info, compute_dtype=self.compute_dtype, draft=True
+        )
+
+    def _drafter_step(self) -> None:
+        grad_norm = torch.nn.utils.clip_grad_norm_(self.drafter.parameters(), self.args.max_grad_norm)
+        self._metrics["train"]["drafter/grad_norm"].append(grad_norm.item())
+        self.drafter_optimizer.step()
+        self.drafter_optimizer.zero_grad(set_to_none=True)
+
+    def _drafter_loss(self, inputs: dict[str, torch.Tensor], hidden: list[torch.Tensor]) -> torch.Tensor:
+        """Drafter loss on one micro-batch, after NeMo RL's DSpark objective.
+
+        `drafter_num_anchors` blocks start at random completion tokens; per slot, 0.9 TV(draft, policy) + 0.1 CE on the
+        sampled token + BCE of the confidence head against 1 - TV (the slot's acceptance rate), slots weighted by
+        exp(-k / 4).
+
+        Args:
+            inputs (`dict[str, torch.Tensor]`):
+                The micro-batch, as [`compute_loss`] receives it.
+            hidden (`list[torch.Tensor]`):
+                The policy's hidden states at the drafter's target layers, then after its final norm.
+        """
+        block_size = self.drafter.config.block_size
+        keep = inputs["attention_mask"][0].bool()
+        input_ids, positions = inputs["input_ids"][0][keep], inputs["position_ids"][0][keep]
+        labels = inputs["shift_labels"][0][keep]
+        anchors, mask = dspark_blocks(labels, unpad_tree(inputs), block_size, self.args.drafter_num_anchors)
+        if len(anchors) == 0:
+            return torch.zeros((), device=input_ids.device)
+        slots = anchors[:, None] + torch.arange(block_size, device=anchors.device)
+        targets = labels[slots]
+        model = self.accelerator.unwrap_model(self.model)
+        embed_weight = model.get_input_embeddings().weight.detach()
+        lm_head_weight = model.get_output_embeddings().weight.detach()
+        with torch.no_grad():
+            policy_probs = torch.softmax(
+                torch.nn.functional.linear(hidden[-1][0][keep][slots], lm_head_weight).float(), -1
+            )
+        # The Markov head reads the token before each slot's prediction: the anchor, then the sampled tokens
+        previous_ids = torch.cat([input_ids[anchors][:, None], targets[:, :-1]], 1)
+        dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}[self.compute_dtype]
+        with torch.autocast(input_ids.device.type, dtype=dtype):
+            logits, confidence = self.drafter(
+                torch.cat([h[0][keep] for h in hidden[:-1]], -1),
+                positions,
+                input_ids[anchors],
+                positions[anchors],
+                previous_ids,
+                mask,
+                embed_weight,
+                lm_head_weight,
+            )
+        log_probs = torch.log_softmax(logits.float(), -1)
+        tv = 0.5 * (log_probs.exp() - policy_probs).abs().sum(-1)
+        ce = -log_probs.gather(-1, targets[..., None]).squeeze(-1)
+        bce = torch.nn.functional.binary_cross_entropy_with_logits(confidence, 1 - tv.detach(), reduction="none")
+        weights = torch.exp(-torch.arange(block_size, device=tv.device) / 4.0)
+        loss = ((0.9 * tv + 0.1 * ce + bce) * weights).sum() / (weights.sum() * len(anchors))
+        # Teacher-forced acceptance rate of each slot, comparable to vLLM's per-position acceptance rate
+        acceptance = (1 - tv.detach()).mean(0)
+        self._metrics["train"]["drafter/loss"].append(loss.item())
+        self._metrics["train"]["drafter/acceptance_length"].append((1 + acceptance.cumprod(0).sum()).item())
+        return loss
 
     def _init_lora_sync(self, model: "PeftModel") -> bool:
         """Probe the server and decide the sync mode. Main process only; the decision itself is [`select_adapter_sync`]."""
@@ -3629,6 +3806,12 @@ class AsyncGRPOTrainer(_BaseTrainer):
         forward_start = time.time()
         # MoE models: request router logits so the forward returns the load-balancing loss
         router_kwargs = {"output_router_logits": True} if self.aux_loss_enabled else {}
+        # The drafter learns from the policy's hidden states at its target layers and after the final norm
+        drafter_hidden = []
+        hooks = [
+            module.register_forward_hook(lambda _module, _args, output: drafter_hidden.append(output.detach()))
+            for module in (self._drafter_capture if self.drafter is not None else [])
+        ]
         outputs = model(
             input_ids=input_ids,
             position_ids=position_ids,
@@ -3639,6 +3822,9 @@ class AsyncGRPOTrainer(_BaseTrainer):
             **router_kwargs,
             **unpad_tree(inputs),
         )
+        # Removed before the backward, whose activation recomputation would fire them again
+        for hook in hooks:
+            hook.remove()
         log_probs = outputs.log_probs.flatten()[token_index]
         entropy = outputs.entropy.flatten()[token_index]
         self._last_forward_time_s = time.time() - forward_start
@@ -3682,6 +3868,9 @@ class AsyncGRPOTrainer(_BaseTrainer):
         if self.aux_loss_enabled:
             aux_loss = outputs.aux_loss
             loss = loss + self.router_aux_loss_coef * aux_loss / self.current_gradient_accumulation_steps
+
+        if self.drafter is not None:
+            loss = loss + self._drafter_loss(inputs, drafter_hidden) / self.current_gradient_accumulation_steps
 
         with torch.no_grad():
             local_ratio_sum = coef_1.sum()
@@ -3964,6 +4153,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
 
         logger.info(f"Weight sync: resuming vLLM... (transfer took {t_transfer - t_barrier:.1f}s)")
         if self.accelerator.is_main_process:
+            if self.drafter is not None:
+                self.drafter_transfer.send_weights((name, p.detach()) for name, p in self.drafter.named_parameters())
             self.weight_transfer.resume()
         return t_pause, t_barrier, t_transfer
 
@@ -4011,6 +4202,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
             # The adapter has to exist on the server BEFORE the version moves below: the rollout worker derives the
             # adapter it requests from `model_version`, so bumping first would name one that is not loaded yet.
             self.vllm_client.load_lora_adapter(f"{self._lora_name}-v{version}", adapter_dir)
+            if self.drafter is not None:
+                self.drafter_transfer.send_weights((name, p.detach()) for name, p in self.drafter.named_parameters())
             self.vllm_client.resume()
             stale_version = version - (self.args.max_staleness + 1)
             if stale_version > 0:
